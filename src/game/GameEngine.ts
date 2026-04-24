@@ -39,6 +39,7 @@ export class GameEngine {
   private currentTime = 0
   private animationFrame: number | null = null
   private isRunning = false
+  private gameStartTime = 0
 
   private effectContainer: PIXI.Container
   private comboText: PIXI.Text
@@ -297,6 +298,7 @@ export class GameEngine {
       }
     }
 
+    audioService.playHitSound(result)
     this.showHitEffect(result, track)
     this.showCombo()
   }
@@ -319,6 +321,7 @@ export class GameEngine {
 
         if (note.endTime && currentTime >= note.endTime) {
           this.gameStore.registerPerfect()
+          audioService.playHitSound('perfect')
           this.showHitEffect('perfect', track)
           this.showCombo()
           if (holdSprite.head) {
@@ -517,6 +520,7 @@ export class GameEngine {
             if (!note.hit) {
               note.missed = true
               this.gameStore.registerMiss()
+              audioService.playHitSound('miss')
               this.showHitEffect('miss', note.track)
             }
             this.app.stage.removeChild(sprite)
@@ -538,6 +542,7 @@ export class GameEngine {
             if (!note.hit) {
               note.missed = true
               this.gameStore.registerMiss()
+              audioService.playHitSound('miss')
               this.showHitEffect('miss', note.track)
             }
             this.app.stage.removeChild(sprite)
@@ -554,6 +559,7 @@ export class GameEngine {
           if (currentTime > note.endTime + this.GOOD_WINDOW) {
             note.missed = true
             this.gameStore.registerMiss()
+            audioService.playHitSound('miss')
             holdSprite.active = false
             this.showHitEffect('miss', note.track)
           }
@@ -562,17 +568,25 @@ export class GameEngine {
     }
   }
 
+  private getGameTime(): number {
+    const audioTime = audioService.getCurrentTime() * 1000
+    const internalTime = this.gameStartTime > 0 
+      ? (performance.now() / 1000 - this.gameStartTime) * 1000 
+      : 0
+    
+    return Math.max(audioTime, internalTime)
+  }
+
   private gameLoop = () => {
     if (!this.isRunning) return
 
-    const audioTime = audioService.getCurrentTime() * 1000
-    this.currentTime = audioTime
+    const currentTime = this.getGameTime()
+    this.currentTime = currentTime
     this.gameStore.setCurrentTime(this.currentTime)
 
     this.update(this.currentTime)
 
     const allNotesProcessed = this.notes.every(note => note.hit || note.missed)
-    const currentTime = this.gameStore.currentTime
     const songEndTime = this.song.duration * 1000
 
     if (allNotesProcessed && currentTime >= songEndTime - 500) {
@@ -589,11 +603,13 @@ export class GameEngine {
     this.isRunning = true
     this.gameStore.startGame(this.song)
     
-    const success = await audioService.play(this.song)
-    if (!success) {
-      console.error('Failed to play song')
-      return false
+    try {
+      await audioService.play(this.song)
+    } catch (e) {
+      console.warn('Audio playback issue, continuing with internal timer:', e)
     }
+    
+    this.gameStartTime = performance.now() / 1000
     
     this.gameLoop()
     return true
@@ -609,10 +625,15 @@ export class GameEngine {
     }
   }
 
-  resume() {
+  async resume() {
     this.isRunning = true
     this.gameStore.resumeGame()
-    audioService.resume(this.song)
+    try {
+      await audioService.resume(this.song)
+    } catch (e) {
+      console.warn('Audio resume issue:', e)
+    }
+    this.gameStartTime = performance.now() / 1000 - this.gameStore.currentTime / 1000
     this.gameLoop()
   }
 
