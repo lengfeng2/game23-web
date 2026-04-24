@@ -39,12 +39,18 @@ export class GameEngine {
   private currentTime = 0
   private animationFrame: number | null = null
   private isRunning = false
+  private isDestroyed = false
   private gameStartTime = 0
 
   private effectContainer: PIXI.Container
   private comboText: PIXI.Text
   private hitText: PIXI.Text
   private lastHitTime = 0
+
+  private keyDownHandler!: (e: KeyboardEvent) => void
+  private keyUpHandler!: (e: KeyboardEvent) => void
+
+  private activeHoldNoteByTrack: (Note | null)[] = [null, null, null, null]
 
   constructor(container: HTMLElement, song: Song) {
     this.container = container
@@ -70,10 +76,13 @@ export class GameEngine {
     
     container.appendChild(this.app.view as any)
     
+    this.createKeyHandlers()
     this.setupEventListeners()
   }
 
   private initTracks() {
+    if (!this.app || !this.app.screen) return
+    
     const { width, height } = this.app.screen
     const trackWidth = width / this.TRACK_COUNT
     const judgeLineY = height * this.JUDGE_LINE_Y_RATIO
@@ -100,6 +109,8 @@ export class GameEngine {
   }
 
   private initUI() {
+    if (!this.app || !this.app.screen) return
+    
     const { width, height } = this.app.screen
     const judgeLineY = height * this.JUDGE_LINE_Y_RATIO
 
@@ -171,7 +182,7 @@ export class GameEngine {
     return notes.sort((a, b) => a.startTime - b.startTime)
   }
 
-  private setupEventListeners() {
+  private createKeyHandlers() {
     const keyMap: Record<string, number> = {
       'd': 0,
       'f': 1,
@@ -183,30 +194,69 @@ export class GameEngine {
       'K': 3
     }
 
-    window.addEventListener('keydown', (e) => {
+    this.keyDownHandler = (e: KeyboardEvent) => {
+      if (this.isDestroyed) return
+      
       const track = keyMap[e.key]
-      if (track !== undefined && this.keyStates[track] === 'up') {
-        this.keyStates[track] = 'down'
-        this.handleTap(track)
-        this.animateKeyPress(track, true)
+      if (track !== undefined) {
+        if (this.gameStore.isPlaying && !this.gameStore.isPaused) {
+          if (this.keyStates[track] === 'up') {
+            this.keyStates[track] = 'down'
+            this.handleTap(track)
+            this.animateKeyPress(track, true)
+          } else if (this.keyStates[track] === 'down') {
+            this.keyStates[track] = 'held'
+          }
+        }
       }
       
       if (e.key === 'Escape') {
-        this.gameStore.pauseGame()
+        if (this.gameStore.isPlaying) {
+          if (this.gameStore.isPaused) {
+            this.resume()
+          } else {
+            this.pause()
+          }
+        }
       }
-    })
+    }
 
-    window.addEventListener('keyup', (e) => {
+    this.keyUpHandler = (e: KeyboardEvent) => {
+      if (this.isDestroyed) return
+      
       const track = keyMap[e.key]
       if (track !== undefined) {
         this.keyStates[track] = 'up'
-        this.handleRelease(track)
-        this.animateKeyPress(track, false)
+        
+        if (this.gameStore.isPlaying && !this.gameStore.isPaused) {
+          this.handleRelease(track)
+          this.animateKeyPress(track, false)
+        }
       }
-    })
+    }
+  }
+
+  private setupEventListeners() {
+    window.addEventListener('keydown', this.keyDownHandler)
+    window.addEventListener('keyup', this.keyUpHandler)
+  }
+
+  private removeEventListeners() {
+    window.removeEventListener('keydown', this.keyDownHandler)
+    window.removeEventListener('keyup', this.keyUpHandler)
+  }
+
+  private isAppValid(): boolean {
+    return !this.isDestroyed && 
+           this.app !== null && 
+           this.app !== undefined &&
+           this.app.screen !== null &&
+           this.app.screen !== undefined
   }
 
   private animateKeyPress(track: number, pressed: boolean) {
+    if (!this.isAppValid()) return
+    
     const { width, height } = this.app.screen
     const trackWidth = width / this.TRACK_COUNT
     const judgeLineY = height * this.JUDGE_LINE_Y_RATIO
@@ -214,6 +264,8 @@ export class GameEngine {
 
     const x = trackWidth * track + trackWidth * (1 - this.NOTE_WIDTH_RATIO) / 2
     const noteWidth = trackWidth * this.NOTE_WIDTH_RATIO
+
+    if (!this.app || !this.app.stage) return
 
     const keyRect = this.app.stage.children.find(child => {
       if (child instanceof PIXI.Graphics && child.name === `key_${track}`) {
@@ -250,6 +302,9 @@ export class GameEngine {
   }
 
   private handleTap(track: number) {
+    if (!this.isAppValid()) return
+    if (!this.gameStore.isPlaying || this.gameStore.isPaused) return
+    
     const currentTime = this.gameStore.currentTime
     const judgeLineY = this.app.screen.height * this.JUDGE_LINE_Y_RATIO
 
@@ -260,7 +315,9 @@ export class GameEngine {
       Math.abs(note.startTime - currentTime) <= this.GOOD_WINDOW
     )
 
-    if (activeNotes.length === 0) return
+    if (activeNotes.length === 0) {
+      return
+    }
 
     const note = activeNotes.sort((a, b) => 
       Math.abs(a.startTime - currentTime) - Math.abs(b.startTime - currentTime)
@@ -285,6 +342,8 @@ export class GameEngine {
     note.hitTime = currentTime
 
     if (note.type === 'hold') {
+      this.activeHoldNoteByTrack[track] = note
+      
       const holdSprite = this.holdNoteSprites.get(note.id)
       if (holdSprite) {
         holdSprite.active = true
@@ -304,33 +363,52 @@ export class GameEngine {
   }
 
   private handleRelease(track: number) {
+    if (!this.isAppValid()) return
+    if (!this.gameStore.isPlaying || this.gameStore.isPaused) return
+    
     const currentTime = this.gameStore.currentTime
 
-    const activeHoldNotes = this.notes.filter(note => 
-      note.track === track && 
-      note.type === 'hold' && 
-      note.hit && 
-      !note.missed
-    )
-
-    for (const note of activeHoldNotes) {
-      const holdSprite = this.holdNoteSprites.get(note.id)
+    const activeHoldNote = this.activeHoldNoteByTrack[track]
+    if (activeHoldNote && activeHoldNote.type === 'hold' && activeHoldNote.hit && !activeHoldNote.missed) {
+      const holdSprite = this.holdNoteSprites.get(activeHoldNote.id)
+      
       if (holdSprite && holdSprite.active) {
         holdSprite.active = false
-        this.animateHoldHead(note, false)
+        this.animateHoldHead(activeHoldNote, false)
 
-        if (note.endTime && currentTime >= note.endTime) {
-          this.gameStore.registerPerfect()
-          audioService.playHitSound('perfect')
-          this.showHitEffect('perfect', track)
-          this.showCombo()
-          if (holdSprite.head) {
-            this.animateNoteHit(holdSprite.head, 'perfect')
+        if (activeHoldNote.endTime) {
+          const endTimeDiff = Math.abs(currentTime - activeHoldNote.endTime)
+          
+          if (endTimeDiff <= this.PERFECT_WINDOW) {
+            this.gameStore.registerPerfect()
+            audioService.playHitSound('perfect')
+            this.showHitEffect('perfect', track)
+            this.showCombo()
+          } else if (endTimeDiff <= this.GOOD_WINDOW) {
+            this.gameStore.registerGood()
+            audioService.playHitSound('good')
+            this.showHitEffect('good', track)
+            this.showCombo()
+          } else {
+            activeHoldNote.missed = true
+            this.gameStore.registerMiss()
+            audioService.playHitSound('miss')
+            this.showHitEffect('miss', track)
           }
-          this.holdNoteSprites.delete(note.id)
+
+          if (holdSprite.head) {
+            const result: HitResult = endTimeDiff <= this.PERFECT_WINDOW ? 'perfect' : 
+                                     endTimeDiff <= this.GOOD_WINDOW ? 'good' : 'miss'
+            this.animateNoteHit(holdSprite.head, result)
+          }
+          this.holdNoteSprites.delete(activeHoldNote.id)
         }
+
+        this.activeHoldNoteByTrack[track] = null
       }
     }
+
+    this.activeHoldNoteByTrack[track] = null
   }
 
   private animateNoteHit(sprite: NoteSprite, result: HitResult) {
@@ -345,13 +423,15 @@ export class GameEngine {
     sprite.alpha = 0.5
 
     setTimeout(() => {
-      if (this.app.stage.children.includes(sprite)) {
+      if (!this.isDestroyed && this.app && this.app.stage && this.app.stage.children.includes(sprite)) {
         this.app.stage.removeChild(sprite)
       }
     }, 100)
   }
 
   private animateHoldHead(note: Note, active: boolean) {
+    if (!this.isAppValid()) return
+    
     const sprite = this.holdNoteSprites.get(note.id)
     if (sprite && sprite.head) {
       if (active) {
@@ -365,6 +445,8 @@ export class GameEngine {
   }
 
   private showHitEffect(result: HitResult, track: number) {
+    if (!this.isAppValid()) return
+    
     const now = Date.now()
     if (now - this.lastHitTime < 100) return
     this.lastHitTime = now
@@ -386,7 +468,11 @@ export class GameEngine {
     this.hitText.alpha = 1
     this.hitText.scale.set(1)
 
+    const judgeLineY = this.app.screen.height * this.JUDGE_LINE_Y_RATIO
+
     const animate = () => {
+      if (this.isDestroyed) return
+      
       if (this.hitText.alpha > 0) {
         this.hitText.alpha -= 0.05
         this.hitText.y -= 1
@@ -394,7 +480,9 @@ export class GameEngine {
         this.hitText.scale.y += 0.01
         requestAnimationFrame(animate)
       } else {
-        this.hitText.y = this.app.screen.height * this.JUDGE_LINE_Y_RATIO - 50
+        if (this.app && this.app.screen) {
+          this.hitText.y = judgeLineY - 50
+        }
       }
     }
     animate()
@@ -402,12 +490,15 @@ export class GameEngine {
 
   private showCombo() {
     if (this.gameStore.combo < 2) return
+    if (!this.isAppValid()) return
 
     this.comboText.text = `${this.gameStore.combo} COMBO`
     this.comboText.alpha = 1
     this.comboText.scale.set(1)
 
     const animate = () => {
+      if (this.isDestroyed) return
+      
       if (this.comboText.alpha > 0) {
         this.comboText.alpha -= 0.03
         this.comboText.scale.x += 0.005
@@ -419,7 +510,11 @@ export class GameEngine {
   }
 
   private createNoteSprite(note: Note): NoteSprite {
-    const { width, height } = this.app.screen
+    if (!this.isAppValid()) {
+      throw new Error('App is not valid')
+    }
+    
+    const { width } = this.app.screen
     const trackWidth = width / this.TRACK_COUNT
     
     const x = trackWidth * note.track + trackWidth * (1 - this.NOTE_WIDTH_RATIO) / 2
@@ -444,9 +539,12 @@ export class GameEngine {
   }
 
   private createHoldNoteSprite(note: Note): HoldNoteSprite {
-    const { width, height } = this.app.screen
+    if (!this.isAppValid()) {
+      throw new Error('App is not valid')
+    }
+    
+    const { width } = this.app.screen
     const trackWidth = width / this.TRACK_COUNT
-    const judgeLineY = height * this.JUDGE_LINE_Y_RATIO
     
     const x = trackWidth * note.track + trackWidth * (1 - this.NOTE_WIDTH_RATIO) / 2
     const noteWidth = trackWidth * this.NOTE_WIDTH_RATIO
@@ -488,6 +586,8 @@ export class GameEngine {
   }
 
   private update(currentTime: number) {
+    if (!this.isAppValid()) return
+    
     const { height } = this.app.screen
     const judgeLineY = height * this.JUDGE_LINE_Y_RATIO
     const speed = this.gameStore.speed * this.SPEED_MULTIPLIER
@@ -502,9 +602,14 @@ export class GameEngine {
 
       if (note.type === 'hold') {
         if (!holdSprite) {
-          const newSprite = this.createHoldNoteSprite(note)
-          this.holdNoteSprites.set(note.id, newSprite)
-          this.app.stage.addChild(newSprite)
+          try {
+            const newSprite = this.createHoldNoteSprite(note)
+            this.holdNoteSprites.set(note.id, newSprite)
+            this.app.stage.addChild(newSprite)
+          } catch (e) {
+            console.warn('Failed to create hold note sprite:', e)
+            continue
+          }
         }
         
         const sprite = this.holdNoteSprites.get(note.id)
@@ -523,15 +628,26 @@ export class GameEngine {
               audioService.playHitSound('miss')
               this.showHitEffect('miss', note.track)
             }
-            this.app.stage.removeChild(sprite)
+            if (this.app.stage.children.includes(sprite)) {
+              this.app.stage.removeChild(sprite)
+            }
             this.holdNoteSprites.delete(note.id)
+            
+            if (this.activeHoldNoteByTrack[note.track]?.id === note.id) {
+              this.activeHoldNoteByTrack[note.track] = null
+            }
           }
         }
       } else {
         if (!noteSprite) {
-          const newSprite = this.createNoteSprite(note)
-          this.noteSprites.set(note.id, newSprite)
-          this.app.stage.addChild(newSprite)
+          try {
+            const newSprite = this.createNoteSprite(note)
+            this.noteSprites.set(note.id, newSprite)
+            this.app.stage.addChild(newSprite)
+          } catch (e) {
+            console.warn('Failed to create note sprite:', e)
+            continue
+          }
         }
         
         const sprite = this.noteSprites.get(note.id)
@@ -545,7 +661,9 @@ export class GameEngine {
               audioService.playHitSound('miss')
               this.showHitEffect('miss', note.track)
             }
-            this.app.stage.removeChild(sprite)
+            if (this.app.stage.children.includes(sprite)) {
+              this.app.stage.removeChild(sprite)
+            }
             this.noteSprites.delete(note.id)
           }
         }
@@ -556,12 +674,27 @@ export class GameEngine {
       if (note.type === 'hold' && note.hit && note.endTime && !note.missed) {
         const holdSprite = this.holdNoteSprites.get(note.id)
         if (holdSprite && holdSprite.active) {
+          const isKeyStillHeld = this.keyStates[note.track] === 'down' || this.keyStates[note.track] === 'held'
+          
+          if (!isKeyStillHeld) {
+            holdSprite.active = false
+            this.animateHoldHead(note, false)
+            
+            if (this.activeHoldNoteByTrack[note.track]?.id === note.id) {
+              this.activeHoldNoteByTrack[note.track] = null
+            }
+          }
+          
           if (currentTime > note.endTime + this.GOOD_WINDOW) {
             note.missed = true
             this.gameStore.registerMiss()
             audioService.playHitSound('miss')
             holdSprite.active = false
             this.showHitEffect('miss', note.track)
+            
+            if (this.activeHoldNoteByTrack[note.track]?.id === note.id) {
+              this.activeHoldNoteByTrack[note.track] = null
+            }
           }
         }
       }
@@ -578,7 +711,8 @@ export class GameEngine {
   }
 
   private gameLoop = () => {
-    if (!this.isRunning) return
+    if (!this.isRunning || this.isDestroyed) return
+    if (!this.isAppValid()) return
 
     const currentTime = this.getGameTime()
     this.currentTime = currentTime
@@ -600,6 +734,8 @@ export class GameEngine {
   }
 
   async start(): Promise<boolean> {
+    if (this.isDestroyed) return false
+    
     this.isRunning = true
     this.gameStore.startGame(this.song)
     
@@ -616,6 +752,8 @@ export class GameEngine {
   }
 
   pause() {
+    if (this.isDestroyed) return
+    
     this.isRunning = false
     this.gameStore.pauseGame()
     audioService.pause()
@@ -626,6 +764,8 @@ export class GameEngine {
   }
 
   async resume() {
+    if (this.isDestroyed) return
+    
     this.isRunning = true
     this.gameStore.resumeGame()
     try {
@@ -638,6 +778,8 @@ export class GameEngine {
   }
 
   endGame() {
+    if (this.isDestroyed) return
+    
     this.isRunning = false
     this.gameStore.endGame()
     audioService.stop()
@@ -648,11 +790,28 @@ export class GameEngine {
   }
 
   destroy() {
+    if (this.isDestroyed) return
+    
+    this.isDestroyed = true
     this.isRunning = false
+    
+    this.removeEventListeners()
+    
     audioService.stop()
+    
     if (this.animationFrame) {
       cancelAnimationFrame(this.animationFrame)
+      this.animationFrame = null
     }
-    this.app.destroy(true)
+    
+    this.activeHoldNoteByTrack = [null, null, null, null]
+    
+    try {
+      if (this.app) {
+        this.app.destroy(true)
+      }
+    } catch (e) {
+      console.warn('Error during app destruction:', e)
+    }
   }
 }
